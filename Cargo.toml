@@ -3,6 +3,7 @@ name = "lcd-menu"
 version = "0.1.0"
 edition = "2024"
 authors = [ "Sy <samuel.noesslboeck@gmail.com>" ]
+description = "A no-std, zero-allocations library for creating interactive menus for LCD-Displays on embedded systems"
 license = "MIT"
 
 [dependencies]
