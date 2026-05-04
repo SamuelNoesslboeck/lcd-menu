@@ -1,52 +1,81 @@
+#![doc = include_str!("../README.md")]
 #![crate_name = "lcd_menu"]
 #![cfg_attr(not(feature = "simulated"), no_std)]
+#![deny(missing_docs)]
 
 /* Submodules */
+mod lcd;
+
 #[cfg(feature = "simulated")]
 mod simulated;
+use itoa::{Buffer, Integer};
 #[cfg(feature = "simulated")]
 pub use simulated::*;
-
-#[cfg(test)]
-mod test;
 /**/
 
-pub trait Display {
+/// General trait that can be used to implement various displays
+pub trait LcdDisplay {
+    /// Error type of the generic display
     type Error;
 
+    /// This function should clear the display completely
     fn clear(&mut self) -> Result<(), Self::Error>;
 
-    fn write_pos(&mut self, col_id : usize, row_id : usize, text : &[u8]) -> Result<(), Self::Error>; 
+    /// Moves the LCD cursor to the given position
+    fn move_cursor(&mut self, col_id : usize, row_id : usize);
 
-    // fn write_row(&mut self, row_id : usize, text : &[u8]) -> Result<(), Self::Error>;
+    /// This function should write the `text` given as a byte slice with the length `len`
+    fn write(&mut self, text : &[u8]) -> Result<(), Self::Error>; 
 }
 
 /// A no-std, zero-allocations interactive LCD-Menu
-pub struct LcdMenu<'a, D : Display, S> {
+/// 
+/// ### Generics
+/// 
+/// - `D : LcdDisplay`: The display type used
+/// - `S`: Any state type that can be accessed through the interactive functions later to manage variables etc.
+pub struct LcdMenu<'a, D : LcdDisplay, S> {
+    /// Reference to the list of pages
     page_list : &'a [MenuPage<'a, D, S>],
     /// Number of (columns, rows)
     dim : (usize, usize), 
     
+    /// The LCD display in use
     pub lcd : D, 
-    pub state : S,
 
     // State
+    /// A custom user defined state
+    pub state : S,
+
+    /// The ID (place in array) of the page that is currently selected, should not be set externally.
+    /// Use [Self::goto_page()] and [Self::current_page()]
     current_page_id : usize,
+    /// Whether or not the current page has even a single selectable element
+    page_has_selectable : bool, 
+
+    /// The ID (place in array) of the row currently selected, the row at this index is *not guaranteed* to be 
+    /// a selectable element. It is only if [Self::page_has_selectable] is `true`
     current_row_id : usize,
+    /// The ID of the row that is currently displayed on top, this variable is automatically adjusted with up and down actions
     scrolled_row_id : usize,
     /// Whether or not the current row is being selected
-    row_is_selected : bool
+    row_is_selected : bool, 
+
+    /// Column position of the writing cursor
+    cursor_col : usize,
+    /// Row position of the writing cursor
+    cursor_row : usize
 }
 
 // Helper implementation
-impl<'a, D : Display> LcdMenu<'a, D, ()> {
+impl<'a, D : LcdDisplay> LcdMenu<'a, D, ()> {
     /// Creates a new LCD-Menu without a state using the base page and the display specified
     pub const fn new(page_list : &'a [MenuPage<'a, D, ()>], lcd : D, dim : (usize, usize)) -> Self {
-        Self::new_with_state(page_list, lcd, dim, ())
+        Self::new_with_state(page_list, lcd, dim,  ())
     }
 }
 
-impl<'a, D : Display, S> LcdMenu<'a, D, S> {
+impl<'a, D : LcdDisplay, S> LcdMenu<'a, D, S> {
     /// Creates a new menu with a given state using the base page and the display specified
     pub const fn new_with_state(page_list : &'a [MenuPage<'a, D, S>], lcd : D, dim : (usize, usize), state : S) -> Self {
         if page_list.len() == 0 {
@@ -55,34 +84,45 @@ impl<'a, D : Display, S> LcdMenu<'a, D, S> {
 
         Self {
             page_list,
-
             dim,
 
             lcd, 
             state,
 
             current_page_id: 0,
+            page_has_selectable: true,
+
             current_row_id: 0,
             scrolled_row_id: 0,
-            row_is_selected: false
+            row_is_selected: false,
+
+            cursor_col: 0,
+            cursor_row: 0
         }
     }
 
+    /// Starts the menu and makes sure everything is setup properly
     pub fn start(&mut self) -> Result<(), D::Error> {
         self.goto_page(0)   // Start at base page
     }
 
     /* Getters */
+        /// Returns a reference to the current page displayed
         pub fn current_page(&self) -> &'a MenuPage<'a, D, S> {
             &self.page_list[self.current_page_id]
         }
 
+        /// Returns the currently active row, it is not guaranteed to be selectable, but the menu preferes selectable rows
         pub fn current_row(&self) -> &'a MenuRow<'a, D, S> {
             &self.current_page().row_list[self.current_row_id]
         }
     /**/
 
     /* Scrolling */
+        /// Returns the first row selectable previous to the row with the given id `from`. The function
+        /// will loop back around in the array, meaning the index returned can be a higher than the one given!
+        /// 
+        /// Returns `None` if there is no selectable element (excluding the starting one)
         pub fn prev_selectable_row(&self, from : usize) -> Option<usize> {
             let mut index = from;
             let page_ref = self.current_page();
@@ -106,6 +146,10 @@ impl<'a, D : Display, S> LcdMenu<'a, D, S> {
             }
         }
 
+        /// Returns the first row selectable following to the row with the given id `from`. The function
+        /// will loop back around in the array, meaning the index returned can be a lower than the one given!
+        /// 
+        /// Returns `None` if there is no selectable element (excluding the starting one)
         pub fn next_selectable_row(&self, from : usize) -> Option<usize> {
             let mut index = from;
             let page_ref = self.current_page();
@@ -129,6 +173,20 @@ impl<'a, D : Display, S> LcdMenu<'a, D, S> {
             }
         }
 
+        /// Returns the first selectable row of a page from the top down. Returns `None` if not a single selectable one has been found
+        pub fn first_selectable_row(&self) -> Option<usize> {
+            let page_ref = self.current_page();
+
+            for i in 0 .. page_ref.row_list.len() {
+                if page_ref.row_list[i].is_selectable() {
+                    return Some(i);
+                }
+            }
+
+            None
+        }
+
+        /// Moves the menu to bring the line with the given `index` into view, scrolling accordingly
         pub fn goto_line(&mut self, index : usize) -> Result<(), D::Error> {
             let old_index = self.current_row_id;
             self.current_row_id = index;
@@ -162,17 +220,19 @@ impl<'a, D : Display, S> LcdMenu<'a, D, S> {
             }
 
             self.current_page_id = page_id;
-
+            self.current_row_id = 0;          // Make sure no errors arise
             self.scrolled_row_id = 0;          // Make sure the scrolling is not out of place
-            if self.current_page().row_list[0].is_selectable() {
-                self.goto_line(0)?;
+    
+
+            // Go to the top of the page or the first selectable element
+            if let Some(selectable) = self.first_selectable_row() {
+                self.goto_line(selectable)?;
+                self.page_has_selectable = true;
             } else {
-                self.goto_line(
-                self.next_selectable_row(0)
-                    .unwrap_or(0)
-                )?;    
+                self.goto_line(0)?;
+                self.page_has_selectable = false;
             }
-           // Go to the top of the page
+
             self.render_all()                 // Make sure the page is rendered
         }
 
@@ -182,6 +242,60 @@ impl<'a, D : Display, S> LcdMenu<'a, D, S> {
         }
     /**/
 
+    /* Writing helpers */
+        /// Moves the internal and LCD cursor to the given location
+        pub fn move_cursor(&mut self, col : usize, row : usize) -> Result<(), D::Error> {
+            if col > self.dim.0 {
+                panic!("Cursor column position out of bounds!");
+                // TODO: Maybe proper error type?
+            }
+
+            if row > self.dim.1 {
+                panic!("Cursor row position out of bounds!");
+                // TODO: Maybe proper error type?
+            }
+
+            self.lcd.move_cursor(col, row);
+
+            self.cursor_col = col;
+            self.cursor_row = row;
+
+            Ok(())
+        }
+
+        /// Writes the given byte string `text` to the display, moving the cursor accordingly
+        pub fn write_str(&mut self, text : &[u8]) -> Result<(), D::Error> {
+            // TODO: Add truncation
+
+            self.lcd.write(text)?;
+            self.cursor_col += text.len();
+            Ok(())
+        }
+
+        /// Writes the given bool variable to the display as text (either `true` / `false`)
+        pub fn write_bool(&mut self, b : bool) -> Result<(), D::Error> {
+            if b {
+                self.write_str(b"true")
+            } else {
+                self.write_str(b"false")
+            }
+        }
+
+        /// Writes the given bool to the display, represented by a tick-box (`[ ]` / `[X]`)
+        pub fn write_box(&mut self, b : bool) -> Result<(), D::Error> {
+            if b {
+                self.write_str(b"[X]")
+            } else {
+                self.write_str(b"[ ]")
+            }
+        }
+
+        /// Writes the given integer to the display using `itoa`
+        pub fn write_int<I : Integer>(&mut self, i : I) -> Result<(), D::Error> {
+            let mut buf = Buffer::new();
+            self.write_str(buf.format(i).as_bytes())
+        }
+    /**/
 
     /* Rendering */
         /// Renders a single row of the display
@@ -194,12 +308,20 @@ impl<'a, D : Display, S> LcdMenu<'a, D, S> {
             let index = self.scrolled_row_id + row_id;
             let page_ref = self.current_page();
 
+            self.move_cursor(0, row_id)?;
+
             if index < page_ref.row_list.len() {
-                page_ref.row_list[index].render(self, row_id, self.current_row_id == index)
+                page_ref.row_list[index].render(self, self.current_row_id == index)?;
             } else {
                 // TODO: Maybe add a clear line here? 
-                Ok(())
             }
+
+            // Padd with whitespaces
+            for _ in self.cursor_col .. self.dim.0 {
+                self.write_str(b" ")?;
+            }
+
+            Ok(())
         }
 
         /// Fully renders the display
@@ -220,7 +342,8 @@ impl<'a, D : Display, S> LcdMenu<'a, D, S> {
             // Check if the current row is selected, passing the action to it if that's the case
             let row_ref = self.current_row();
             if self.row_is_selected {
-                return row_ref.up(self);
+                row_ref.up(self)?;
+                return self.render_row(self.current_row_id - self.scrolled_row_id);
             } 
 
             // Go to the previous selectable element, looping back downwards if at the top and defaulting to 0 if 
@@ -242,8 +365,8 @@ impl<'a, D : Display, S> LcdMenu<'a, D, S> {
 
         /// Selects / Deselects the current element
         pub fn select(&mut self) -> Result<(), D::Error> {
-            // Fallback logic
-            if self.prev_selectable_row(self.current_row_id).is_none() {
+            // Fallback logic for no selectables
+            if !self.page_has_selectable {
                 if let Some(parent_id) = self.current_page().parent_id {
                     return self.goto_page(parent_id);
                 } else {
@@ -252,7 +375,7 @@ impl<'a, D : Display, S> LcdMenu<'a, D, S> {
             }
 
             self.current_row().select(self)?;
-            self.render_row(self.current_row_id)
+            self.render_row(self.current_row_id - self.scrolled_row_id)
         }
 
         /// Triggers a `down` action in the currently selected element or moves the page down
@@ -260,7 +383,8 @@ impl<'a, D : Display, S> LcdMenu<'a, D, S> {
             // Check if the current row is selected, passing the action to it if that's the case
             let row_ref = self.current_row();
             if self.row_is_selected {
-                return row_ref.down(self);
+                row_ref.down(self)?;
+                return self.render_row(self.current_row_id - self.scrolled_row_id);
             } 
 
             // Go to the next selectable element, looping back upwards if at the bottom and defaulting to 0 if 
@@ -283,12 +407,12 @@ impl<'a, D : Display, S> LcdMenu<'a, D, S> {
 
 /// A page in the menu, can hold any amount of rows that it accesses through a slice reference. These rows can then be selected
 /// with the three menu interaction options `up`, `down` and `select`
-pub struct MenuPage<'a, D : Display, S> {
+pub struct MenuPage<'a, D : LcdDisplay, S> {
     row_list : &'a [MenuRow<'a, D, S>],
     parent_id : Option<usize>
 }
 
-impl<'a, D : Display, S> MenuPage<'a, D, S> {
+impl<'a, D : LcdDisplay, S> MenuPage<'a, D, S> {
     /// Creates a new menu page with the given rows `row_list`
     /// 
     /// ### Panics
@@ -307,32 +431,55 @@ impl<'a, D : Display, S> MenuPage<'a, D, S> {
     }
 }
 
-pub struct MenuRow<'a, D : Display, S> {
+/// A single row in the LCD menu, a row can have dynamic or static text and made interactive
+pub struct MenuRow<'a, D : LcdDisplay, S> {
     row_type : RowType<'a, D, S>,
     /// Determines what should happen if the row gets selected, `None` if it is not selectable
     on_select : Option<SelectType<'a, D, S>>
 }
 
-impl<'a, D : Display, S> MenuRow<'a, D, S> {
+impl<'a, D : LcdDisplay, S> MenuRow<'a, D, S> {
+    /// Creates a new static text row
     pub const fn new_static(text : &'a [u8]) -> Self {
         Self {
             row_type: RowType::StaticText(text),
+            on_select: None
+        }
+    }
 
+    /// Creates a new dynamic text row
+    /// 
+    /// Text printing is fully left to the user, use the write function in menus like [LcdMenu::write_str], [LcdMenu::write_int] etc. to 
+    /// print text to your screen
+    pub const fn new_dynamic(func : fn(&mut LcdMenu<'a, D, S>) -> Result<(), D::Error>) -> Self {
+        Self {
+            row_type: RowType::DynamicText(func),
             on_select: None
         }
     }
 
     /* In-Line modifiers */
+        /// Converts the row into a link back to the parent page, don't forget to define it 
+        /// as `Some()` in the row constructor!
+        pub const fn make_return(mut self) -> Self {
+            self.on_select = Some(SelectType::Return);
+            self
+        }
+
+        /// Converts the row into a link to the page with the given id `page_id` (page position in array)
         pub const fn make_link(mut self, page_id : usize) -> Self {
             self.on_select = Some(SelectType::Link(page_id));
             self
         }
 
+        /// Converts the row to a button that executes the function `on_click` when selected, the row does not stay selected! 
         pub const fn make_button(mut self, on_click : fn(&mut LcdMenu<'a, D, S>)) -> Self {
             self.on_select = Some(SelectType::Button(on_click));
             self
         }
 
+        /// Converts the row to an option which can be selected and will then be passed the `up` and `down` 
+        /// events to your custom `on_up` and `on_down` functions given
         pub const fn make_option(mut self, on_up : fn(&mut LcdMenu<'a, D, S>), on_down : fn(&mut LcdMenu<'a, D, S>)) -> Self {
             self.on_select = Some(SelectType::Option(on_up, on_down));
             self
@@ -340,6 +487,7 @@ impl<'a, D : Display, S> MenuRow<'a, D, S> {
     /**/
 
     /* Getters */
+        /// Whether the row is selectable or not
         pub fn is_selectable(&self) -> bool {
             self.on_select.is_some()
         }
@@ -401,34 +549,27 @@ impl<'a, D : Display, S> MenuRow<'a, D, S> {
     /// 
     /// - `row_id`: Is the ID on the LCD this row will be rendered to
     /// - `active`: Decides whether the row is currently active or not
-    pub fn render(&self, menu : &mut LcdMenu<'a, D, S>, row_id : usize, active : bool) -> Result<(), D::Error> {
-        let offset;
-
+    pub fn render(&self, menu : &mut LcdMenu<'a, D, S>, active : bool) -> Result<(), D::Error> {
         // Generates a specific prefix if the row is selectable
         if self.is_selectable() {
             if active {
-                if let Some(SelectType::Option(_, _)) = self.on_select {
-                    menu.lcd.write_pos(0, row_id, b"=>")?;      // Selected option prefix
+                if matches!(self.on_select, Some(SelectType::Option(_, _))) & menu.row_is_selected {
+                    menu.write_str(b"=>")?;      // Selected option prefix
                 } else {
-                    menu.lcd.write_pos(0, row_id, b"> ")?;      // Currently active row
+                    menu.write_str(b"> ")?;      // Currently active row
                 }
                 
             } else {
-                menu.lcd.write_pos(0, row_id, b"- ")?;          // General option prefix
+                menu.write_str(b"- ")?;          // General option prefix
             }   
-            
-            offset = 2;
-        } else {
-            offset = 0;
         }
 
         match self.row_type {
             RowType::StaticText(text) => {
-                menu.lcd.write_pos(offset, row_id, text)
+                menu.write_str(text)
             },
             RowType::DynamicText(func) => {
-                let text = func(self, menu);
-                menu.lcd.write_pos(offset, row_id, text)
+                func(menu)  // Writing is left to the caller
             }
         }
     }
@@ -436,15 +577,15 @@ impl<'a, D : Display, S> MenuRow<'a, D, S> {
 
 /// Represents different kinds of rows that the menu can hold. Enables text to be statically defined or 
 /// generated on rendering the row
-pub enum RowType<'a, D : Display, S> {
+pub enum RowType<'a, D : LcdDisplay, S> {
     /// A row of static text that is the same every time (general text)
     StaticText(&'a [u8]),
     /// Dynamic text is rendered when opening the page (Info that does not need to be updated)
-    DynamicText(fn(&MenuRow<'a, D, S>, &mut LcdMenu<'a, D, S>) -> &'a [u8])
+    DynamicText(fn(&mut LcdMenu<'a, D, S>) -> Result<(), D::Error>)
 }
 
 /// Different types of selections the menu can hold
-pub enum SelectType<'a, D : Display, S> {
+pub enum SelectType<'a, D : LcdDisplay, S> {
     /// A quick option to return to the parent page (don't forget to declare the `parent_id` field as `Some(...)` in the page struct!)
     Return,
     /// Link to the page with the given ID (page id is it's position in the page array)
